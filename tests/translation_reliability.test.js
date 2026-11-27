@@ -33,6 +33,11 @@ function loadBackground() {
     const sync = makeChromeStorage();
     const listeners = {};
     let fetchImpl = async () => { throw new Error('Unexpected fetch'); };
+    const logs = [];
+    const backgroundConsole = Object.fromEntries(['log', 'warn', 'error'].map(level => [
+        level,
+        (...args) => logs.push({ level, args })
+    ]));
     const chrome = {
         runtime: {
             lastError: null,
@@ -50,7 +55,7 @@ function loadBackground() {
     };
     const sandbox = {
         chrome,
-        console,
+        console: backgroundConsole,
         URL,
         AbortController,
         TextEncoder,
@@ -89,6 +94,8 @@ function loadBackground() {
         storage: local.data,
         syncStorage: sync.data,
         listeners,
+        logs,
+        clearLogs() { logs.length = 0; },
         setFetch(fn) { fetchImpl = fn; }
     };
 }
@@ -115,13 +122,20 @@ function settings(overrides = {}) {
 }
 
 function fakeResponse({ status = 200, data = {}, body = '', headers = {} } = {}) {
-    return {
+    let bodyRead = false;
+    const response = {
         ok: status >= 200 && status < 300,
         status,
         headers: { get(name) { return headers[name.toLowerCase()] ?? null; } },
-        async text() { return body; },
-        async json() { return data; }
+        async text() {
+            assert.equal(bodyRead, false, 'response body can only be read once');
+            bodyRead = true;
+            return body;
+        },
+        async json() { return data; },
+        clone() { return fakeResponse({ status, data, body, headers }); }
     };
+    return response;
 }
 
 function openAIResponse(content, finishReason = 'stop') {
@@ -204,6 +218,203 @@ test('local model requests use the same bounded retry policy', async () => {
     }), 100);
     assert.equal(result, '本地成功');
     assert.equal(calls, 2);
+});
+
+function localRequestLogs(env) {
+    return env.logs.filter(entry => entry.args[0] === '[YT Bilingual][Local Request]');
+}
+
+test('native local requests log full request and response while preserving parsed result', async () => {
+    const env = loadBackground();
+    const responseBody = JSON.stringify({ response: '我是资深 AI 工程师。', done: true, done_reason: 'stop' });
+    let request;
+    env.setFetch(async (url, init) => {
+        request = { url, init };
+        return fakeResponse({
+            data: { response: '我是资深 AI 工程师。', done: true, done_reason: 'stop' },
+            body: responseBody
+        });
+    });
+
+    const result = await env.hooks.fetchOllama('你是什么角色', settings({
+        aiProvider: 'local',
+        localEndpoint: 'http://localhost:11435/api/generate',
+        localModel: 'hp-trans-llama32:latest'
+    }), 120);
+
+    assert.equal(result, '我是资深 AI 工程师。');
+    assert.equal(request.url, 'http://localhost:11435/api/generate');
+    const logs = localRequestLogs(env);
+    assert.equal(logs.length, 2);
+    assert.equal(logs[0].args[1].type, 'request');
+    assert.equal(logs[0].args[1].url, request.url);
+    assert.equal(logs[0].args[1].method, 'POST');
+    assert.equal(JSON.stringify(logs[0].args[1].headers), JSON.stringify({ 'Content-Type': 'application/json' }));
+    assert.deepEqual(JSON.parse(logs[0].args[1].body), JSON.parse(request.init.body));
+    assert.equal(logs[0].args[1].body.includes('你是什么角色'), true);
+    assert.equal(logs[1].args[1].type, 'response');
+    assert.equal(logs[1].args[1].status, 200);
+    assert.equal(logs[1].args[1].body, responseBody);
+    assert.equal(typeof logs[1].args[1].elapsedMs, 'number');
+});
+
+test('local OpenAI-compatible requests log full Authorization header and response', async () => {
+    const env = loadBackground();
+    const responseBody = JSON.stringify({ choices: [{ message: { content: '本地兼容成功' }, finish_reason: 'stop' }] });
+    let request;
+    env.setFetch(async (url, init) => {
+        request = { url, init };
+        return fakeResponse({
+            data: { choices: [{ message: { content: '本地兼容成功' }, finish_reason: 'stop' }] },
+            body: responseBody
+        });
+    });
+
+    const result = await env.hooks.fetchOllama('测试 prompt', settings({
+        aiProvider: 'local',
+        localEndpoint: 'http://localhost:1234',
+        localModel: 'local-test',
+        apiKey: 'local-secret-test'
+    }), 80);
+
+    assert.equal(result, '本地兼容成功');
+    assert.equal(request.url, 'http://localhost:1234/v1/chat/completions');
+    const logs = localRequestLogs(env);
+    assert.equal(logs.length, 2);
+    assert.equal(logs[0].args[1].headers.Authorization, 'Bearer local-secret-test');
+    assert.deepEqual(JSON.parse(logs[0].args[1].body), JSON.parse(request.init.body));
+    assert.equal(logs[1].args[1].body, responseBody);
+});
+
+test('local request retry logs each attempt and complete response bodies', async () => {
+    const env = loadBackground();
+    let calls = 0;
+    env.setFetch(async () => {
+        calls++;
+        if (calls === 1) return fakeResponse({ status: 503, body: 'busy: retry in 2s' });
+        const body = JSON.stringify({ response: '重试成功', done: true });
+        return fakeResponse({ data: { response: '重试成功', done: true }, body });
+    });
+
+    const result = await env.hooks.fetchOllama('prompt', settings({
+        aiProvider: 'local',
+        localEndpoint: 'http://localhost:11435/api/generate',
+        localModel: 'test-local',
+        translationMaxRetries: 1,
+        translationRetryDelayMs: 0
+    }), 100);
+
+    assert.equal(result, '重试成功');
+    const logs = localRequestLogs(env);
+    assert.deepEqual(logs.filter(entry => entry.args[1].type === 'request').map(entry => entry.args[1].attempt), [1, 2]);
+    assert.deepEqual(logs.filter(entry => entry.args[1].type === 'response').map(entry => entry.args[1].status), [503, 200]);
+    assert.equal(logs.find(entry => entry.args[1].status === 503).args[1].body, 'busy: retry in 2s');
+});
+
+test('local 403 logs complete body but preserves the existing truncated error', async () => {
+    const env = loadBackground();
+    const body = 'denied '.repeat(60);
+    let calls = 0;
+    env.setFetch(async () => {
+        calls++;
+        return fakeResponse({ status: 403, body });
+    });
+
+    await assert.rejects(
+        env.hooks.fetchOllama('prompt', settings({
+            aiProvider: 'local',
+            localEndpoint: 'http://localhost:11435/api/generate',
+            localModel: 'test-local',
+            translationMaxRetries: 2
+        }), 100),
+        error => error.message === `Local model error 403: ${body.slice(0, 300)}` && error.details.attempts === 1
+    );
+
+    assert.equal(calls, 1);
+    const responseLog = localRequestLogs(env).find(entry => entry.args[1].type === 'response');
+    assert.equal(responseLog.args[1].status, 403);
+    assert.equal(responseLog.args[1].body, body);
+});
+
+test('local transport failures are logged and cloud requests are excluded', async () => {
+    const env = loadBackground();
+    env.setFetch(async () => { throw new Error('connection refused'); });
+
+    await assert.rejects(
+        env.hooks.fetchOllama('prompt', settings({
+            aiProvider: 'local',
+            localEndpoint: 'http://localhost:11435/api/generate',
+            localModel: 'test-local'
+        }), 100),
+        error => error.code === 'NETWORK_ERROR' && error.message === 'connection refused'
+    );
+    const errorLog = localRequestLogs(env).find(entry => entry.args[1].type === 'error');
+    assert.equal(errorLog.args[1].error.message, 'connection refused');
+    assert.equal(typeof errorLog.args[1].elapsedMs, 'number');
+
+    env.clearLogs();
+    env.setFetch(async () => openAIResponse('云端成功'));
+    assert.equal(await env.hooks.fetchOpenAI('system', 'user', settings(), 100), '云端成功');
+    assert.equal(localRequestLogs(env).length, 0);
+});
+
+test('local connection test sends a minimal native Ollama probe request', async () => {
+    const env = loadBackground();
+    let request;
+    env.setFetch(async (url, init) => {
+        request = { url, body: JSON.parse(init.body) };
+        return fakeResponse({
+            data: { response: '我是资深 AI 工程师。', done: true, done_reason: 'stop' },
+            body: JSON.stringify({ response: '我是资深 AI 工程师。', done: true, done_reason: 'stop' })
+        });
+    });
+    const response = await new Promise(resolve => {
+        env.listeners.message({
+            action: 'testConnection',
+            settings: {
+                aiProvider: 'local',
+                localEndpoint: 'http://localhost:11435/api/generate',
+                localModel: 'hp-trans-llama32:latest',
+                localTranslationTimeoutMs: 500,
+                translationMaxRetries: 0
+            }
+        }, { tab: { id: 1 } }, resolve);
+    });
+
+    assert.equal(response.success, true);
+    assert.equal(request.url, 'http://localhost:11435/api/generate');
+    assert.deepEqual(JSON.parse(JSON.stringify(request.body)), {
+        model: 'hp-trans-llama32:latest',
+        prompt: '你是什么角色',
+        stream: false
+    });
+});
+
+test('local OpenAI-compatible connection test retains chat-completions format', async () => {
+    const env = loadBackground();
+    let request;
+    env.setFetch(async (url, init) => {
+        request = { url, body: JSON.parse(init.body) };
+        return openAIResponse('Connection successful');
+    });
+    const response = await new Promise(resolve => {
+        env.listeners.message({
+            action: 'testConnection',
+            settings: {
+                aiProvider: 'local',
+                localEndpoint: 'http://localhost:1234',
+                localModel: 'local-test',
+                apiKey: 'local-key',
+                translationTimeoutMs: 500,
+                translationMaxRetries: 0
+            }
+        }, { tab: { id: 1 } }, resolve);
+    });
+
+    assert.equal(response.success, true);
+    assert.equal(request.url, 'http://localhost:1234/v1/chat/completions');
+    assert.equal(request.body.model, 'local-test');
+    assert.equal(Array.isArray(request.body.messages), true);
 });
 
 test('empty model responses are retried and remain explicit failures', async () => {

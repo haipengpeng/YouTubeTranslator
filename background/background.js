@@ -351,7 +351,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return true;
         }
         // skipCache=true so we always make a real network request
-        handleTranslate('Great, the connection works.', 'en', 'zh', s, [], true, 'fast')
+        const localEndpoint = s.localEndpoint || 'http://localhost:11434/api/generate';
+        const isNativeLocalEndpoint = s.aiProvider === 'local' && localEndpoint.includes('/api/generate');
+        const connectionTest = isNativeLocalEndpoint
+            ? testLocalConnection(s)
+            : handleTranslate('Great, the connection works.', 'en', 'zh', s, [], true, 'fast');
+        connectionTest
             .then(result => sendResponse({ success: true, result }))
             .catch(err => sendResponse({ success: false, error: err.message }));
         return true;
@@ -774,12 +779,55 @@ async function fetchAttempt(url, init, timeoutMs, requestOptions = {}) {
 
 async function requestJsonWithRetry(url, init, settings, provider, requestOptions = {}) {
     const policy = getRequestPolicy(settings, provider);
+    const logLocalRequest = provider === 'local';
+    const logLocal = record => {
+        if (!logLocalRequest) return;
+        try {
+            console.log('[YT Bilingual][Local Request]', record);
+        } catch (_) {
+            // Diagnostics must never change request behavior.
+        }
+    };
     let lastError = null;
     for (let attempt = 0; attempt <= policy.maxRetries; attempt++) {
+        const startedAt = Date.now();
+        if (logLocalRequest) {
+            logLocal({
+                type: 'request',
+                attempt: attempt + 1,
+                url,
+                method: init.method || 'GET',
+                headers: init.headers || {},
+                body: init.body ?? null
+            });
+        }
         try {
-            const response = await fetchAttempt(url, init, policy.timeoutMs, requestOptions);
+            let response;
+            try {
+                response = await fetchAttempt(url, init, policy.timeoutMs, requestOptions);
+            } catch (error) {
+                logLocal({
+                    type: 'error',
+                    attempt: attempt + 1,
+                    elapsedMs: Date.now() - startedAt,
+                    error: {
+                        name: error?.name || 'Error',
+                        message: error?.message || String(error),
+                        stack: error?.stack || ''
+                    }
+                });
+                throw error;
+            }
+
             if (!response.ok) {
                 const body = await response.text();
+                logLocal({
+                    type: 'response',
+                    attempt: attempt + 1,
+                    status: response.status,
+                    elapsedMs: Date.now() - startedAt,
+                    body
+                });
                 const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
                 throw new TranslationError(`${provider === 'local' ? 'Local model' : 'API'} error ${response.status}: ${body.slice(0, 300)}`, {
                     code: 'HTTP_ERROR',
@@ -788,6 +836,22 @@ async function requestJsonWithRetry(url, init, settings, provider, requestOption
                     details: retryAfterMs !== null ? { retryAfterMs } : null
                 });
             }
+
+            if (logLocalRequest) {
+                try {
+                    const body = await response.clone().text();
+                    logLocal({
+                        type: 'response',
+                        attempt: attempt + 1,
+                        status: response.status,
+                        elapsedMs: Date.now() - startedAt,
+                        body
+                    });
+                } catch (_) {
+                    // Response diagnostics are best-effort; the original body remains available.
+                }
+            }
+
             try {
                 const data = await response.json();
                 assertRequestCurrent(requestOptions);
@@ -1637,6 +1701,32 @@ async function fetchOpenAI(system, user, settings, maxTokens = 1000, requestOpti
 }
 
 // ─── Fetch: Ollama (/api/generate) ───────────────────────────────────────────
+
+async function testLocalConnection(settings) {
+    const endpoint = settings.localEndpoint || 'http://localhost:11434/api/generate';
+    const init = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            model: settings.localModel,
+            prompt: '你是什么角色',
+            stream: false
+        })
+    };
+    const result = await requestJsonWithRetry(endpoint, init, settings, 'local', {
+        validateResponse(data) {
+            const text = String(data?.response || '').trim();
+            if (!text) {
+                throw new TranslationError('The local model returned an empty response.', {
+                    code: 'EMPTY_TRANSLATION_RESPONSE',
+                    retryable: true
+                });
+            }
+            return { text, provider: 'ollama' };
+        }
+    });
+    return result.text;
+}
 
 async function fetchOllama(prompt, settings, numPredict = 800, requestOptions = {}) {
     const endpoint = settings.localEndpoint || 'http://localhost:11434/api/generate';
